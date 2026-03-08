@@ -128,17 +128,20 @@ class AdaptiveSpladeLoss(losses.SpladeLoss):
     regularization constant regardless of dataset characteristics.
 
     At each step:
-        effective_lambda = document_regularizer_weight * EMA(base_loss / flops_loss)
+        effective_lambda = document_regularizer_weight * clip(EMA(base_loss) / EMA(flops_loss), r_min, r_max)
 
     ``document_regularizer_weight`` becomes a dimensionless ratio (e.g. 0.1 means
     "FLOPS contributes 10% of the KL gradient magnitude") rather than an absolute
     weight that needs per-dataset tuning.
     """
 
-    def __init__(self, *args, ema_decay: float = 0.99, **kwargs):
+    def __init__(self, *args, ema_decay: float = 0.99, r_min: float = 0.1, r_max: float = 10.0, **kwargs):
         super().__init__(*args, **kwargs)
         self.ema_decay = ema_decay
-        self.ema_ratio: float | None = None
+        self.r_min = r_min
+        self.r_max = r_max
+        self.ema_kl: float | None = None
+        self.ema_flops: float | None = None
 
     def forward(self, sentence_features, labels=None):
         embeddings = [
@@ -164,21 +167,29 @@ class AdaptiveSpladeLoss(losses.SpladeLoss):
                 torch.cat(embeddings[1:])
             )
 
-        # Compute per-step ratio and smooth with EMA
-        ratio = base_loss_value.detach().item() / max(corpus_loss.detach().item(), 1e-8)
-        if self.ema_ratio is None:
-            self.ema_ratio = ratio
+        # Update EMAs separately for KL and FLOPS losses
+        kl_val = base_loss_value.detach().item()
+        flops_val = corpus_loss.detach().item()
+
+        if self.ema_kl is None:
+            self.ema_kl = kl_val
+            self.ema_flops = flops_val
         else:
-            self.ema_ratio = self.ema_decay * self.ema_ratio + (1 - self.ema_decay) * ratio
+            self.ema_kl = self.ema_decay * self.ema_kl + (1 - self.ema_decay) * kl_val
+            self.ema_flops = self.ema_decay * self.ema_flops + (1 - self.ema_decay) * flops_val
+
+        # Compute ratio from EMAs and apply clip
+        ratio = self.ema_kl / max(self.ema_flops, 1e-8)
+        clipped_ratio = max(self.r_min, min(self.r_max, ratio))
 
         loss_dict["document_regularizer_loss"] = (
-            corpus_loss * self.document_regularizer_weight * self.ema_ratio
+            corpus_loss * self.document_regularizer_weight * clipped_ratio
         )
 
         if self.query_regularizer_weight is not None:
             query_loss = self.query_regularizer.compute_loss_from_embeddings(embeddings[0])
             loss_dict["query_regularizer_loss"] = (
-                query_loss * self.query_regularizer_weight * self.ema_ratio
+                query_loss * self.query_regularizer_weight * clipped_ratio
             )
 
         return loss_dict
@@ -343,6 +354,18 @@ def parse_args():
              "dataset-agnostic. (default: False)"
     )
     parser.add_argument(
+        "--r_min",
+        type=float,
+        default=0.1,
+        help="Minimum value for the adaptive ratio clip (only used with --adaptive_regularizer). (default: 0.1)"
+    )
+    parser.add_argument(
+        "--r_max",
+        type=float,
+        default=10.0,
+        help="Maximum value for the adaptive ratio clip (only used with --adaptive_regularizer). (default: 10.0)"
+    )
+    parser.add_argument(
         "--symmetric",
         action="store_true",
         help="Symmetric (bi-encoder) sparse model where both query and document use "
@@ -409,7 +432,7 @@ def main():
         temperature=args.temperature,
     )
     loss_cls = AdaptiveSpladeLoss if args.adaptive_regularizer else losses.SpladeLoss
-    train_loss = loss_cls(
+    loss_kwargs = dict(
         model=model,
         loss=inner_loss,
         document_regularizer_weight=args.document_regularizer_weight,
@@ -418,7 +441,11 @@ def main():
         query_regularizer_weight=args.query_regularizer_weight,
     )
     if args.adaptive_regularizer:
-        print(f"Using adaptive FLOPS regularization (ratio={args.document_regularizer_weight})")
+        loss_kwargs["r_min"] = args.r_min
+        loss_kwargs["r_max"] = args.r_max
+    train_loss = loss_cls(**loss_kwargs)
+    if args.adaptive_regularizer:
+        print(f"Using adaptive FLOPS regularization (lambda_0={args.document_regularizer_weight}, r_min={args.r_min}, r_max={args.r_max})")
 
     effective_max_steps = cap_max_steps(
         args.max_steps, len(train_dataset), args.train_batch_size, args.gradient_accumulation_steps
