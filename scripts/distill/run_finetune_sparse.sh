@@ -6,7 +6,7 @@ PROJECT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 EVAL_SCRIPT="$SCRIPT_DIR/../eval/evaluate_model.py"
 
 INPUT_DIR="$PROJECT_DIR/artifacts/teacher-score-gemma2-seeded"
-OUTPUT_DIR="$PROJECT_DIR/artifacts/models/distilled-sparse-multilingual-500steps-seeded"
+OUTPUT_DIR="$PROJECT_DIR/artifacts/models/distilled-sparse-multilingual-500steps-seeded-baseline"
 EVAL_DATA_DIR="$PROJECT_DIR/data/eval"
 RESULTS_FILE="$OUTPUT_DIR/finetune_results.json"
 
@@ -16,9 +16,7 @@ NUM_GPUS=8
 
 # Adaptive regularizer settings
 ADAPTIVE_REGULARIZER=true
-DOCUMENT_REGULARIZER_WEIGHT=0.1
-R_MIN=0.1
-R_MAX=10.0
+DOCUMENT_REGULARIZER_WEIGHT=0.2
 
 # Dataset configurations: "model_subdir|eval_dataset_name"
 # - model_subdir: used for training data path and output model directory
@@ -121,9 +119,7 @@ echo "========================================"
 echo "Base model: $MODEL_NAME"
 echo "Adaptive regularizer: $ADAPTIVE_REGULARIZER"
 if [ "$ADAPTIVE_REGULARIZER" = true ]; then
-    echo "  lambda_0: $DOCUMENT_REGULARIZER_WEIGHT"
-    echo "  r_min: $R_MIN"
-    echo "  r_max: $R_MAX"
+    echo "  ratio: $DOCUMENT_REGULARIZER_WEIGHT"
 fi
 echo "========================================"
 echo ""
@@ -171,8 +167,6 @@ for config in "${DATASET_CONFIGS[@]}"; do
         FINETUNE_ARGS+=(
             --adaptive_regularizer
             --document_regularizer_weight "$DOCUMENT_REGULARIZER_WEIGHT"
-            --r_min "$R_MIN"
-            --r_max "$R_MAX"
         )
     fi
 
