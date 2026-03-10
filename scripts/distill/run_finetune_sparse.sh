@@ -6,7 +6,7 @@ PROJECT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 EVAL_SCRIPT="$SCRIPT_DIR/../eval/evaluate_model.py"
 
 INPUT_DIR="$PROJECT_DIR/artifacts/teacher-score-gemma2-seeded"
-OUTPUT_DIR="$PROJECT_DIR/artifacts/models/distilled-sparse-multilingual-500steps-seeded-baseline"
+OUTPUT_DIR="$PROJECT_DIR/artifacts/models/distilled-sparse-multilingual-500steps-seeded-z-normalization-protect"
 EVAL_DATA_DIR="$PROJECT_DIR/data/eval"
 RESULTS_FILE="$OUTPUT_DIR/finetune_results.json"
 
@@ -138,13 +138,13 @@ for config in "${DATASET_CONFIGS[@]}"; do
     # ----------------------------------------
     # Step 1: Evaluate BEFORE fine-tuning
     # ----------------------------------------
-    echo ""
-    echo "[1/3] Evaluating base model BEFORE fine-tuning..."
-    run_eval "$MODEL_NAME" "$eval_dataset" "$BEFORE_EVAL_JSON"
+    # echo ""
+    # echo "[1/3] Evaluating base model BEFORE fine-tuning..."
+    # run_eval "$MODEL_NAME" "$eval_dataset" "$BEFORE_EVAL_JSON"
 
-    BEFORE_NDCG=$(extract_metric "$BEFORE_EVAL_JSON" "$eval_dataset" "ndcg@10")
-    BEFORE_RECALL=$(extract_metric "$BEFORE_EVAL_JSON" "$eval_dataset" "recall@10")
-    echo "  BEFORE - NDCG@10: $BEFORE_NDCG, Recall@10: $BEFORE_RECALL"
+    # BEFORE_NDCG=$(extract_metric "$BEFORE_EVAL_JSON" "$eval_dataset" "ndcg@10")
+    # BEFORE_RECALL=$(extract_metric "$BEFORE_EVAL_JSON" "$eval_dataset" "recall@10")
+    # echo "  BEFORE - NDCG@10: $BEFORE_NDCG, Recall@10: $BEFORE_RECALL"
 
     # ----------------------------------------
     # Step 2: Fine-tune
@@ -154,6 +154,8 @@ for config in "${DATASET_CONFIGS[@]}"; do
 
     FINETUNE_ARGS=(
         --dataset "$dataset"
+        --per_query_normalize # adaptive_temperature
+        --teacher_score_scale_factor 2.0
         --data_path "$INPUT_DIR/${dataset}.json"
         --model_name "$MODEL_NAME"
         --output_dir "$OUTPUT_DIR/${dataset}"
@@ -186,16 +188,17 @@ for config in "${DATASET_CONFIGS[@]}"; do
     # ----------------------------------------
     # Compute and record changes
     # ----------------------------------------
-    NDCG_CHANGE=$(compute_change "$BEFORE_NDCG" "$AFTER_NDCG")
-    RECALL_CHANGE=$(compute_change "$BEFORE_RECALL" "$AFTER_RECALL")
+    # NDCG_CHANGE=$(compute_change "$BEFORE_NDCG" "$AFTER_NDCG")
+    # RECALL_CHANGE=$(compute_change "$BEFORE_RECALL" "$AFTER_RECALL")
 
-    echo ""
-    echo "  >>> IMPROVEMENT <<<"
-    echo "  NDCG@10:   $BEFORE_NDCG -> $AFTER_NDCG (${NDCG_CHANGE}%)"
-    echo "  Recall@10: $BEFORE_RECALL -> $AFTER_RECALL (${RECALL_CHANGE}%)"
+    # echo ""
+    # echo "  >>> IMPROVEMENT <<<"
+    # echo "  NDCG@10:   $BEFORE_NDCG -> $AFTER_NDCG (${NDCG_CHANGE}%)"
+    # echo "  Recall@10: $BEFORE_RECALL -> $AFTER_RECALL (${RECALL_CHANGE}%)"
 
     # Append to results file
-    append_result "$dataset" "$BEFORE_NDCG" "$AFTER_NDCG" "$NDCG_CHANGE" "$BEFORE_RECALL" "$AFTER_RECALL" "$RECALL_CHANGE"
+    # append_result "$dataset" "$BEFORE_NDCG" "$AFTER_NDCG" "$NDCG_CHANGE" "$BEFORE_RECALL" "$AFTER_RECALL" "$RECALL_CHANGE"
+    append_result "$dataset" 0.0 "$AFTER_NDCG" 0.0 0.0 "$AFTER_RECALL" 0.0
 
     echo ""
 done

@@ -33,7 +33,15 @@ DATASET_TO_MTEB_TASK = {
 }
 
 
-def load_and_convert(jsonl_path: str, num_negatives: int, teacher_score_scale_factor: float, topN: int = None, normalize_scores: bool = True):
+def load_and_convert(
+    jsonl_path: str,
+    num_negatives: int,
+    teacher_score_scale_factor: float,
+    topN: int = None,
+    normalize_scores: bool = True,
+    per_query_normalize: bool = False,
+    adaptive_temperature: bool = False,
+):
     """Load teacher-scored data and convert to (query, positive, negative1, ..., negativeK) format.
 
     Identical to the dense version -- the data format is model-agnostic.
@@ -41,9 +49,17 @@ def load_and_convert(jsonl_path: str, num_negatives: int, teacher_score_scale_fa
     For sparse models with dot-product similarity (larger magnitude student scores),
     this should be much larger than for dense cosine models (default 1.0 vs 0.025).
 
-    When normalize_scores is True, teacher scores are standardized (zero mean, unit
-    variance) per-dataset before applying teacher_score_scale_factor.  This makes
-    the scale factor portable across datasets with different raw score ranges.
+    Normalization modes (mutually exclusive, checked in order):
+    1. per_query_normalize=True: Each query's scores are z-normalized independently
+       (zero mean, unit variance per query). This addresses the issue where different
+       queries have vastly different score dispersions. KL divergence is sensitive to
+       score spread, so normalizing per-query ensures consistent learning signal.
+    2. adaptive_temperature=True: Instead of z-normalizing, scale each query's scores
+       by (reference_std / query_std) to achieve a target dispersion. This is equivalent
+       to using a per-query adaptive temperature in the softmax.
+    3. normalize_scores=True (default): Per-dataset normalization (original behavior).
+       All scores are standardized using dataset-wide mean and std.
+    4. None of the above: Raw scores multiplied by teacher_score_scale_factor.
     """
     queries, positives, labels = [], [], []
     negatives_cols = {f"negative{i+1}": [] for i in range(num_negatives)}
@@ -52,25 +68,63 @@ def load_and_convert(jsonl_path: str, num_negatives: int, teacher_score_scale_fa
     with open(jsonl_path, "r", encoding="utf-8") as f:
         data_array = json.load(f)
 
-    # Compute per-dataset score statistics for normalization
-    if normalize_scores:
-        all_scores = [s for ex in data_array for s in ex["scores"]]
-        mu = sum(all_scores) / len(all_scores)
-        std = (sum((s - mu) ** 2 for s in all_scores) / len(all_scores)) ** 0.5
-        std = max(std, 1e-8)
-        print(f"Teacher score normalization: mean={mu:.4f}, std={std:.4f}")
-    else:
-        mu, std = 0.0, 1.0
-
-    def scale(raw_score: float) -> float:
-        return ((raw_score - mu) / std) * teacher_score_scale_factor
-
+    # Compute per-query statistics for per-query methods
+    query_stats = []
     for ex in data_array:
+        raw_scores = ex["scores"]
+        if raw_scores:
+            q_mu = sum(raw_scores) / len(raw_scores)
+            q_std = (sum((s - q_mu) ** 2 for s in raw_scores) / len(raw_scores)) ** 0.5
+            q_std = max(q_std, 1e-8)
+            query_stats.append({"mu": q_mu, "std": q_std})
+        else:
+            query_stats.append({"mu": 0.0, "std": 1.0})
+
+    # Compute per-dataset statistics (needed for fallback on low-dispersion queries)
+    all_raw_scores = [s for ex in data_array for s in ex["scores"]]
+    global_mu = sum(all_raw_scores) / len(all_raw_scores)
+    global_std = (sum((s - global_mu) ** 2 for s in all_raw_scores) / len(all_raw_scores)) ** 0.5
+    global_std = max(global_std, 1e-8)
+
+    # For per-query methods, compute a min_std threshold below which we fall back to
+    # per-dataset normalization. This prevents amplifying noise in low-dispersion queries.
+    # Use 10th percentile of per-query stds as threshold.
+    if per_query_normalize or adaptive_temperature:
+        sorted_stds = sorted([qs["std"] for qs in query_stats])
+        min_std_threshold = sorted_stds[len(sorted_stds) // 10]  # 10th percentile
+        low_dispersion_count = sum(1 for qs in query_stats if qs["std"] < min_std_threshold)
+        print(f"Low-dispersion protection: min_std_threshold={min_std_threshold:.4f}")
+        print(f"  Queries below threshold (will use per-dataset norm): {low_dispersion_count} ({100*low_dispersion_count/len(query_stats):.1f}%)")
+
+    # Compute reference std for adaptive temperature (median of per-query stds)
+    # Also compute max_temp_factor to cap extreme adjustments
+    if adaptive_temperature and query_stats:
+        all_stds = sorted([qs["std"] for qs in query_stats])
+        reference_std = all_stds[len(all_stds) // 2]  # median
+        # Cap temp_factor to prevent score explosion for low-std queries
+        # max_temp_factor=5 means queries with std < reference_std/5 will be capped
+        max_temp_factor = 5.0
+        min_temp_factor = 0.2
+        print(f"Adaptive temperature: reference_std (median)={reference_std:.4f}")
+        print(f"  std range: [{all_stds[0]:.4f}, {all_stds[-1]:.4f}]")
+        print(f"  temp_factor capped to [{min_temp_factor:.1f}, {max_temp_factor:.1f}]")
+
+    # Print normalization mode info
+    if per_query_normalize:
+        print(f"Teacher score normalization: per-query z-normalization enabled")
+        print(f"  Global stats for fallback: mean={global_mu:.4f}, std={global_std:.4f}")
+    elif adaptive_temperature:
+        print(f"Teacher score normalization: adaptive temperature enabled")
+        print(f"  Global stats for fallback: mean={global_mu:.4f}, std={global_std:.4f}")
+    elif normalize_scores:
+        print(f"Teacher score normalization (per-dataset): mean={global_mu:.4f}, std={global_std:.4f}")
+
+    for idx, ex in enumerate(data_array):
         q = ex["query"]
         docs = ex["docs"]
-        scores = ex["scores"]
+        raw_scores = ex["scores"]
 
-        if not docs or not scores or len(docs) != len(scores):
+        if not docs or not raw_scores or len(docs) != len(raw_scores):
             n_skipped += 1
             print(f"Skipping example because it has no docs or scores")
             assert False
@@ -79,6 +133,37 @@ def load_and_convert(jsonl_path: str, num_negatives: int, teacher_score_scale_fa
             n_skipped += 1
             print(f"Skipping example because it has less than 1 + {num_negatives} docs")
             assert False
+
+        # Apply score transformation based on normalization mode
+        if per_query_normalize:
+            q_mu = query_stats[idx]["mu"]
+            q_std = query_stats[idx]["std"]
+            # For low-dispersion queries, fall back to per-dataset normalization
+            # to avoid amplifying noise (these queries have semantically similar docs)
+            if q_std < min_std_threshold:
+                scores = [((s - global_mu) / global_std) * teacher_score_scale_factor for s in raw_scores]
+            else:
+                # Per-query z-normalization: (s - query_mean) / query_std * scale_factor
+                scores = [((s - q_mu) / q_std) * teacher_score_scale_factor for s in raw_scores]
+        elif adaptive_temperature:
+            q_std = query_stats[idx]["std"]
+            # For low-dispersion queries, fall back to per-dataset normalization
+            if q_std < min_std_threshold:
+                scores = [((s - global_mu) / global_std) * teacher_score_scale_factor for s in raw_scores]
+            else:
+                # Adaptive temperature: scale scores by (reference_std / query_std)
+                # This is equivalent to using temperature * (query_std / reference_std)
+                # Low dispersion queries get amplified, high dispersion queries get dampened
+                temp_factor = reference_std / q_std
+                # Cap temp_factor to prevent score explosion
+                temp_factor = max(min_temp_factor, min(temp_factor, max_temp_factor))
+                scores = [s * temp_factor * teacher_score_scale_factor for s in raw_scores]
+        elif normalize_scores:
+            # Per-dataset normalization (original behavior)
+            scores = [((s - global_mu) / global_std) * teacher_score_scale_factor for s in raw_scores]
+        else:
+            # No normalization
+            scores = [s * teacher_score_scale_factor for s in raw_scores]
 
         best_idx = max(range(len(scores)), key=lambda i: scores[i])
         pos_doc = docs[best_idx]
@@ -97,10 +182,7 @@ def load_and_convert(jsonl_path: str, num_negatives: int, teacher_score_scale_fa
 
             queries.append(q)
             positives.append(pos_doc)
-            labels.append(
-                [scale(pos_score)]
-                + [scale(s) for (_, s) in chunk]
-            )
+            labels.append([pos_score] + [s for (_, s) in chunk])
             for i, (neg_doc, _) in enumerate(chunk):
                 negatives_cols[f"negative{i+1}"].append(neg_doc)
 
@@ -135,9 +217,10 @@ class AdaptiveSpladeLoss(losses.SpladeLoss):
     weight that needs per-dataset tuning.
     """
 
-    def __init__(self, *args, ema_decay: float = 0.99, **kwargs):
+    def __init__(self, *args, ema_decay: float = 0.99, max_ratio: float = 20.0, **kwargs):
         super().__init__(*args, **kwargs)
         self.ema_decay = ema_decay
+        self.max_ratio = max_ratio  # Cap ratio to prevent gradient explosion
         self.ema_ratio: float | None = None
 
     def forward(self, sentence_features, labels=None):
@@ -165,7 +248,10 @@ class AdaptiveSpladeLoss(losses.SpladeLoss):
             )
 
         # Compute per-step ratio and smooth with EMA
+        # Cap the per-step ratio to prevent gradient explosion when flops_loss is very small
         ratio = base_loss_value.detach().item() / max(corpus_loss.detach().item(), 1e-8)
+        ratio = min(ratio, self.max_ratio)  # Prevent extreme ratios from destabilizing training
+
         if self.ema_ratio is None:
             self.ema_ratio = ratio
         else:
@@ -252,6 +338,23 @@ def parse_args():
         help="Standardize teacher scores (zero mean, unit variance) per-dataset before "
              "applying teacher_score_scale_factor. Makes the scale factor portable across "
              "datasets with different raw score ranges. (default: True)"
+    )
+    parser.add_argument(
+        "--per_query_normalize",
+        action="store_true",
+        help="Enable per-query z-normalization. Each query's teacher scores are independently "
+             "standardized (zero mean, unit variance) before applying teacher_score_scale_factor. "
+             "This addresses the issue where different queries have vastly different score "
+             "dispersions. Overrides --normalize_scores when enabled. (default: False)"
+    )
+    parser.add_argument(
+        "--adaptive_temperature",
+        action="store_true",
+        help="Enable per-query adaptive temperature. Instead of z-normalizing, scale each "
+             "query's scores by (reference_std / query_std) where reference_std is the median "
+             "std across all queries. This amplifies low-dispersion queries and dampens "
+             "high-dispersion ones, equivalent to using adaptive temperature in softmax. "
+             "Overrides --normalize_scores when enabled. (default: False)"
     )
     parser.add_argument(
         "--learning_rate",
@@ -378,6 +481,8 @@ def main():
         args.teacher_score_scale_factor,
         args.topN,
         normalize_scores=args.normalize_scores,
+        per_query_normalize=args.per_query_normalize,
+        adaptive_temperature=args.adaptive_temperature,
     )
 
     model = SparseEncoder(args.model_name, trust_remote_code=True)

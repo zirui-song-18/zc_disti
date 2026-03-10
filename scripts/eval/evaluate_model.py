@@ -192,18 +192,37 @@ def evaluate_model(
     # triggers cusparseSpGEMM which needs huge workspace buffers, causing OOM.
     # Fix both: strip truncate_dim and densify embeddings so dot_score uses
     # efficient dense GEMM instead.
-    if is_sparse and pool is None:
+    if is_sparse:
 
         def embed_inputs_sparse(model, sentences, *, is_query=False, convert_to_tensor=True, **kwargs):
-            encode_fn = model.encode_query if is_query else model.encode
-            embs = encode_fn(
-                sentences,
-                batch_size=batch_size,
-                show_progress_bar=True,
-                convert_to_tensor=convert_to_tensor,
-            )
-            if embs.is_sparse:
+            if is_query:
+                # Queries use encode_query (single GPU, usually small)
+                embs = model.encode_query(
+                    sentences,
+                    batch_size=batch_size,
+                    show_progress_bar=True,
+                    convert_to_tensor=convert_to_tensor,
+                )
+            elif pool is not None:
+                # Documents use multi-GPU pool if available
+                embs = model.encode(
+                    sentences,
+                    pool=pool,
+                    batch_size=batch_size,
+                    show_progress_bar=True,
+                    convert_to_tensor=convert_to_tensor,
+                )
+            else:
+                embs = model.encode(
+                    sentences,
+                    batch_size=batch_size,
+                    show_progress_bar=True,
+                    convert_to_tensor=convert_to_tensor,
+                )
+            if hasattr(embs, 'is_sparse') and embs.is_sparse:
                 embs = embs.to_dense()
+            elif not isinstance(embs, torch.Tensor):
+                embs = torch.tensor(embs)
             return embs
 
         evaluator.embed_inputs = embed_inputs_sparse
@@ -360,10 +379,10 @@ Examples:
     model = load_model(args.model_path, args.max_seq_length, sparse=args.sparse)
 
     # Start multi-GPU pool if multiple GPUs are available.
-    # Skipped for sparse models: the pool bypasses asymmetric query/document routing.
+    # For sparse models, the pool is only used for document encoding (not queries).
     num_gpus = torch.cuda.device_count()
     pool = None
-    if num_gpus > 1 and not args.sparse:
+    if num_gpus > 1:
         print(f"Starting multi-GPU encoding pool on {num_gpus} GPUs")
         pool = model.start_multi_process_pool(
             target_devices=[f"cuda:{i}" for i in range(num_gpus)]
