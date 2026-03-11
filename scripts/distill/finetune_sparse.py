@@ -608,7 +608,7 @@ def cap_max_steps(max_steps: int, dataset_size: int, batch_size: int, gradient_a
         return max_steps
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     steps_per_epoch = max(dataset_size // (batch_size * world_size * gradient_accumulation_steps), 1)
-    effective = min(max_steps, 5000) # steps_per_epoch
+    effective = min(max_steps, steps_per_epoch)
     print(f"1 epoch = {steps_per_epoch} steps, max_steps = {max_steps} → effective_max_steps = {effective}")
     return effective
 
