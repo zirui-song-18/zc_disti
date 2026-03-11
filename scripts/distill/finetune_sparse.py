@@ -270,6 +270,136 @@ class AdaptiveSpladeLoss(losses.SpladeLoss):
         return loss_dict
 
 
+class DistillLossWithRank:
+    """Combines KL divergence loss with pairwise or listwise rank loss.
+
+    This wrapper adds an explicit ranking objective to the standard KL distillation,
+    which helps when KL alone doesn't preserve ranking (e.g., when teacher scores
+    have small margins that KL's soft distribution matching might blur).
+
+    Loss = L_KL + rank_weight * L_rank
+
+    Rank loss types:
+    - "pairwise": Margin-based loss ensuring student margin >= teacher margin
+      L = Σ max(0, teacher_margin - student_margin) for each (pos, neg) pair
+    - "listwise": ListMLE loss maximizing likelihood of correct ranking
+      L = -Σ log(exp(s_i) / Σ_{j>=i} exp(s_j)) for teacher-sorted order
+    """
+
+    def __init__(
+        self,
+        model,
+        kl_loss,
+        rank_type: str = "pairwise",
+        rank_weight: float = 0.5,
+        similarity_fct=None,
+    ):
+        self.model = model
+        self.kl_loss = kl_loss
+        self.rank_type = rank_type
+        self.rank_weight = rank_weight
+        self.similarity_fct = similarity_fct or util.pairwise_dot_score
+
+    def compute_loss_from_embeddings(self, embeddings, labels):
+        """Compute combined KL + rank loss from embeddings.
+
+        Args:
+            embeddings: List of [query_emb, pos_emb, neg1_emb, neg2_emb, ...]
+                        Each has shape (batch_size, embed_dim)
+            labels: Tensor of shape (batch_size, 1 + num_negatives) with teacher scores
+                    [pos_score, neg1_score, neg2_score, ...]
+
+        Returns:
+            Dict with kl_loss and rank_loss components
+        """
+        # Get KL loss from wrapped loss
+        kl_result = self.kl_loss.compute_loss_from_embeddings(embeddings, labels)
+        if isinstance(kl_result, dict):
+            loss_dict = kl_result
+        else:
+            loss_dict = {"kl_loss": kl_result}
+
+        # Compute student scores: dot(query, doc) for each doc
+        query_emb = embeddings[0]  # (batch_size, embed_dim)
+        doc_embs = embeddings[1:]  # List of (batch_size, embed_dim)
+
+        # Stack doc embeddings: (batch_size, num_docs, embed_dim)
+        docs_stacked = torch.stack(doc_embs, dim=1)
+
+        # Compute similarity scores: (batch_size, num_docs)
+        # query_emb: (batch_size, embed_dim) -> (batch_size, 1, embed_dim)
+        student_scores = torch.bmm(
+            query_emb.unsqueeze(1), docs_stacked.transpose(1, 2)
+        ).squeeze(1)
+
+        teacher_scores = labels  # (batch_size, num_docs)
+
+        # Compute rank loss based on type
+        if self.rank_type == "pairwise":
+            rank_loss = self._pairwise_margin_loss(student_scores, teacher_scores)
+        elif self.rank_type == "listwise":
+            rank_loss = self._listwise_loss(student_scores, teacher_scores)
+        else:
+            raise ValueError(f"Unknown rank_type: {self.rank_type}")
+
+        loss_dict["rank_loss"] = rank_loss * self.rank_weight
+        return loss_dict
+
+    def _pairwise_margin_loss(self, student_scores, teacher_scores):
+        """Pairwise margin distillation: student margin should match teacher margin.
+
+        For each (pos, neg_i) pair:
+            loss += max(0, teacher_margin - student_margin)
+
+        This is a hinge loss that penalizes when student's margin is smaller
+        than teacher's margin, directly encouraging correct ranking.
+        """
+        # pos is index 0, negatives are indices 1, 2, ...
+        pos_student = student_scores[:, 0:1]  # (batch_size, 1)
+        neg_student = student_scores[:, 1:]   # (batch_size, num_negatives)
+        pos_teacher = teacher_scores[:, 0:1]  # (batch_size, 1)
+        neg_teacher = teacher_scores[:, 1:]   # (batch_size, num_negatives)
+
+        # Compute margins
+        student_margins = pos_student - neg_student  # (batch_size, num_negatives)
+        teacher_margins = pos_teacher - neg_teacher  # (batch_size, num_negatives)
+
+        # Hinge loss: penalize when student_margin < teacher_margin
+        margin_loss = torch.clamp(teacher_margins - student_margins, min=0)
+
+        return margin_loss.mean()
+
+    def _listwise_loss(self, student_scores, teacher_scores):
+        """ListMLE: maximize likelihood of teacher's ranking order.
+
+        Sort documents by teacher scores, then compute:
+            L = -Σ log(exp(s_i) / Σ_{j>=i} exp(s_j))
+
+        This directly optimizes for ranking consistency with teacher.
+        """
+        batch_size, num_docs = student_scores.shape
+
+        # Sort by teacher scores (descending)
+        _, sorted_indices = teacher_scores.sort(dim=1, descending=True)
+
+        # Gather student scores in teacher's ranking order
+        sorted_student = student_scores.gather(1, sorted_indices)
+
+        # ListMLE: for each position, probability of being top among remaining
+        # Use log-sum-exp trick for numerical stability
+        loss = 0.0
+        for i in range(num_docs - 1):
+            # Remaining scores from position i onwards
+            remaining = sorted_student[:, i:]  # (batch_size, num_docs - i)
+
+            # Log probability: log(exp(s_i) / sum(exp(remaining)))
+            # = s_i - logsumexp(remaining)
+            log_prob = remaining[:, 0] - torch.logsumexp(remaining, dim=1)
+            loss -= log_prob.mean()
+
+        return loss
+
+
 def parse_args():
     parser = argparse.ArgumentParser(
         description="Fine-tune a SPLADE sparse retrieval model using KL divergence distillation"
@@ -355,6 +485,22 @@ def parse_args():
              "std across all queries. This amplifies low-dispersion queries and dampens "
              "high-dispersion ones, equivalent to using adaptive temperature in softmax. "
              "Overrides --normalize_scores when enabled. (default: False)"
+    )
+    parser.add_argument(
+        "--rank_loss",
+        type=str,
+        choices=["none", "pairwise", "listwise"],
+        default="none",
+        help="Add explicit rank loss to KL distillation. 'pairwise': margin-based loss ensuring "
+             "student margins match teacher margins. 'listwise': ListMLE loss maximizing "
+             "likelihood of correct ranking order. (default: none)"
+    )
+    parser.add_argument(
+        "--rank_loss_weight",
+        type=float,
+        default=0.5,
+        help="Weight for rank loss when --rank_loss is enabled. Final loss = L_KL + weight * L_rank. "
+             "(default: 0.5)"
     )
     parser.add_argument(
         "--learning_rate",
@@ -462,7 +608,7 @@ def cap_max_steps(max_steps: int, dataset_size: int, batch_size: int, gradient_a
         return max_steps
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     steps_per_epoch = max(dataset_size // (batch_size * world_size * gradient_accumulation_steps), 1)
-    effective = min(max_steps, steps_per_epoch)
+    effective = min(max_steps, 5000) # steps_per_epoch
     print(f"1 epoch = {steps_per_epoch} steps, max_steps = {max_steps} → effective_max_steps = {effective}")
     return effective
 
@@ -508,11 +654,25 @@ def main():
 
     # SparseDistillKLDivLoss uses dot-product similarity by default.
     # It MUST be wrapped in SpladeLoss which handles the forward pass and FLOPS regularization.
-    inner_loss = losses.SparseDistillKLDivLoss(
+    kl_loss = losses.SparseDistillKLDivLoss(
         model=model,
         similarity_fct=util.pairwise_dot_score,
         temperature=args.temperature,
     )
+
+    # Optionally wrap KL loss with rank loss
+    if args.rank_loss != "none":
+        inner_loss = DistillLossWithRank(
+            model=model,
+            kl_loss=kl_loss,
+            rank_type=args.rank_loss,
+            rank_weight=args.rank_loss_weight,
+            similarity_fct=util.pairwise_dot_score,
+        )
+        print(f"Using rank loss: type={args.rank_loss}, weight={args.rank_loss_weight}")
+    else:
+        inner_loss = kl_loss
+
     loss_cls = AdaptiveSpladeLoss if args.adaptive_regularizer else losses.SpladeLoss
     train_loss = loss_cls(
         model=model,

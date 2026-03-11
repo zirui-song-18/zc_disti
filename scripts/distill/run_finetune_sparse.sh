@@ -6,7 +6,7 @@ PROJECT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 EVAL_SCRIPT="$SCRIPT_DIR/../eval/evaluate_model.py"
 
 INPUT_DIR="$PROJECT_DIR/artifacts/teacher-score-gemma2-seeded"
-OUTPUT_DIR="$PROJECT_DIR/artifacts/models/distilled-sparse-multilingual-500steps-seeded-z-normalization-protect"
+OUTPUT_DIR="$PROJECT_DIR/artifacts/models/distilled-sparse-multilingual-500steps-seeded-pairwise-05"
 EVAL_DATA_DIR="$PROJECT_DIR/data/eval"
 RESULTS_FILE="$OUTPUT_DIR/finetune_results.json"
 
@@ -154,8 +154,10 @@ for config in "${DATASET_CONFIGS[@]}"; do
 
     FINETUNE_ARGS=(
         --dataset "$dataset"
-        --per_query_normalize # adaptive_temperature
+        --adaptive_temperature # adaptive_temperature per_query_normalize
         --teacher_score_scale_factor 2.0
+        --rank_loss pairwise # listwise pairwise
+        --rank_loss_weight 0.5
         --data_path "$INPUT_DIR/${dataset}.json"
         --model_name "$MODEL_NAME"
         --output_dir "$OUTPUT_DIR/${dataset}"
