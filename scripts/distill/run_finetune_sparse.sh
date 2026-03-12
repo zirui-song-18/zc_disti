@@ -6,13 +6,13 @@ PROJECT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 EVAL_SCRIPT="$SCRIPT_DIR/../eval/evaluate_model.py"
 
 INPUT_DIR="$PROJECT_DIR/artifacts/teacher-score-gemma2-seeded"
-OUTPUT_DIR="$PROJECT_DIR/artifacts/models/distilled-sparse-multilingual-500steps-seeded-pairwise-05"
+OUTPUT_DIR="$PROJECT_DIR/artifacts/models/distilled-sparse-multilingual-500steps-seeded-pairwise-05-bi-encoder"
 EVAL_DATA_DIR="$PROJECT_DIR/data/eval"
 RESULTS_FILE="$OUTPUT_DIR/finetune_results.json"
 
 # MODEL_NAME="opensearch-project/opensearch-neural-sparse-encoding-doc-v3-gte"
 MODEL_NAME="opensearch-project/opensearch-neural-sparse-encoding-multilingual-v1"
-NUM_GPUS=8
+NUM_GPUS=4
 
 # Adaptive regularizer settings
 ADAPTIVE_REGULARIZER=true
@@ -22,7 +22,6 @@ DOCUMENT_REGULARIZER_WEIGHT=0.2
 # - model_subdir: used for training data path and output model directory
 # - eval_dataset_name: used for evaluation data directory under data/eval/
 declare -a DATASET_CONFIGS=(
-    "cure_v1|CUREv1_en"
     "aila-casedocs|AILA_casedocs"
     "financebench|financebench"
     "finqa|finqa"
@@ -33,6 +32,7 @@ declare -a DATASET_CONFIGS=(
     "multi-cpr-video|multi-cpr-video"
     "esci|esci"
     "multi-cpr-ecom|multi-cpr-ecom"
+    "cure_v1|CUREv1_en"
 
 )
 
@@ -53,7 +53,8 @@ run_eval() {
         --data-dir "$EVAL_DATA_DIR" \
         --datasets "$dataset" \
         --sparse \
-        --batch-size 32 \
+        --symmetric \
+        --batch-size 16 \
         --output "$output_json"
 }
 
@@ -138,13 +139,13 @@ for config in "${DATASET_CONFIGS[@]}"; do
     # ----------------------------------------
     # Step 1: Evaluate BEFORE fine-tuning
     # ----------------------------------------
-    # echo ""
-    # echo "[1/3] Evaluating base model BEFORE fine-tuning..."
-    # run_eval "$MODEL_NAME" "$eval_dataset" "$BEFORE_EVAL_JSON"
+    echo ""
+    echo "[1/3] Evaluating base model BEFORE fine-tuning..."
+    run_eval "$MODEL_NAME" "$eval_dataset" "$BEFORE_EVAL_JSON"
 
-    # BEFORE_NDCG=$(extract_metric "$BEFORE_EVAL_JSON" "$eval_dataset" "ndcg@10")
-    # BEFORE_RECALL=$(extract_metric "$BEFORE_EVAL_JSON" "$eval_dataset" "recall@10")
-    # echo "  BEFORE - NDCG@10: $BEFORE_NDCG, Recall@10: $BEFORE_RECALL"
+    BEFORE_NDCG=$(extract_metric "$BEFORE_EVAL_JSON" "$eval_dataset" "ndcg@10")
+    BEFORE_RECALL=$(extract_metric "$BEFORE_EVAL_JSON" "$eval_dataset" "recall@10")
+    echo "  BEFORE - NDCG@10: $BEFORE_NDCG, Recall@10: $BEFORE_RECALL"
 
     # ----------------------------------------
     # Step 2: Fine-tune
@@ -158,6 +159,8 @@ for config in "${DATASET_CONFIGS[@]}"; do
         --teacher_score_scale_factor 2.0
         --rank_loss pairwise # listwise pairwise
         --rank_loss_weight 0.5
+        --symmetric
+        --query_regularizer_weight 3e-5
         --data_path "$INPUT_DIR/${dataset}.json"
         --model_name "$MODEL_NAME"
         --output_dir "$OUTPUT_DIR/${dataset}"

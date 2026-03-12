@@ -122,6 +122,7 @@ def evaluate_model(
     data_dir: Path,
     batch_size: int,
     pool=None,
+    symmetric: bool = False,
 ) -> EvalResult:
     """Evaluate a model on a dataset.
 
@@ -194,31 +195,40 @@ def evaluate_model(
     # efficient dense GEMM instead.
     if is_sparse:
 
-        def embed_inputs_sparse(model, sentences, *, is_query=False, convert_to_tensor=True, **kwargs):
-            if is_query:
-                # Queries use encode_query (single GPU, usually small)
+        def embed_inputs_sparse(model, sentences, *, encode_fn_name=None, convert_to_tensor=True, **kwargs):
+            # InformationRetrievalEvaluator passes encode_fn_name="query" for queries
+            # and encode_fn_name="document" for documents.
+            is_query = (encode_fn_name == "query")
+
+            # In symmetric mode, queries go through encode_document (MLMTransformer)
+            # instead of encode_query (SparseStaticEmbedding / IDF lookup).
+            if is_query and not symmetric:
+                # Inference-free: query via SparseStaticEmbedding
                 embs = model.encode_query(
                     sentences,
                     batch_size=batch_size,
                     show_progress_bar=True,
                     convert_to_tensor=convert_to_tensor,
                 )
-            elif pool is not None:
-                # Documents use multi-GPU pool if available
-                embs = model.encode(
-                    sentences,
-                    pool=pool,
-                    batch_size=batch_size,
-                    show_progress_bar=True,
-                    convert_to_tensor=convert_to_tensor,
-                )
             else:
-                embs = model.encode(
-                    sentences,
-                    batch_size=batch_size,
-                    show_progress_bar=True,
-                    convert_to_tensor=convert_to_tensor,
-                )
+                # Document encoding, or symmetric query encoding — both use MLMTransformer.
+                # Must use encode_document (not bare encode) to explicitly set task="document"
+                # so the Router routes to MLMTransformer+SpladePooling.
+                if pool is not None:
+                    embs = model.encode_document(
+                        sentences,
+                        pool=pool,
+                        batch_size=batch_size,
+                        show_progress_bar=True,
+                        convert_to_tensor=convert_to_tensor,
+                    )
+                else:
+                    embs = model.encode_document(
+                        sentences,
+                        batch_size=batch_size,
+                        show_progress_bar=True,
+                        convert_to_tensor=convert_to_tensor,
+                    )
             if hasattr(embs, 'is_sparse') and embs.is_sparse:
                 embs = embs.to_dense()
             elif not isinstance(embs, torch.Tensor):
@@ -367,6 +377,12 @@ Examples:
         action="store_true",
         help="Load as a SparseEncoder (SPLADE) model instead of a dense SentenceTransformer"
     )
+    parser.add_argument(
+        "--symmetric",
+        action="store_true",
+        help="Use the document encoder (MLMTransformer) for queries too, instead of "
+             "the inference-free SparseStaticEmbedding. Only relevant with --sparse."
+    )
 
     args = parser.parse_args()
 
@@ -399,6 +415,7 @@ Examples:
                     data_dir=args.data_dir,
                     batch_size=args.batch_size,
                     pool=pool,
+                    symmetric=args.symmetric,
                 )
                 results.append(result)
             except Exception as e:

@@ -193,10 +193,17 @@ def load_and_convert(
     return ds
 
 
-def build_router_mapping(num_negatives: int) -> dict[str, str]:
-    """Build router_mapping to route queries through SparseStaticEmbedding
-    and documents through MLMTransformer+SpladePooling."""
-    mapping = {"query": "query", "positive": "document"}
+def build_router_mapping(num_negatives: int, symmetric: bool = False) -> dict[str, str]:
+    """Build router_mapping for the SparseEncoderTrainer.
+
+    In asymmetric (inference-free) mode, queries are routed through
+    SparseStaticEmbedding and documents through MLMTransformer+SpladePooling.
+
+    In symmetric (bi-encoder) mode, ALL columns (including query) are routed
+    through the document path (MLMTransformer+SpladePooling).
+    """
+    query_route = "document" if symmetric else "query"
+    mapping = {"query": query_route, "positive": "document"}
     for i in range(num_negatives):
         mapping[f"negative{i+1}"] = "document"
     return mapping
@@ -689,12 +696,11 @@ def main():
         args.max_steps, len(train_dataset), args.train_batch_size, args.gradient_accumulation_steps
     )
 
-    # For asymmetric models, build router_mapping so the trainer routes "query"
-    # columns through SparseStaticEmbedding and "positive"/"negative*" columns
-    # through MLMTransformer + SpladePooling.
-    # For symmetric models, no router_mapping is needed — all columns use the
-    # same encoder.
-    router_mapping = None if args.symmetric else build_router_mapping(args.num_negatives)
+    # Build router_mapping: in asymmetric mode, queries go through
+    # SparseStaticEmbedding; in symmetric mode, everything goes through
+    # MLMTransformer+SpladePooling (the "document" route).
+    # The mapping is ALWAYS required when the model has a Router module.
+    router_mapping = build_router_mapping(args.num_negatives, symmetric=args.symmetric)
 
     training_args_kwargs = dict(
         output_dir=args.output_dir,
@@ -709,10 +715,12 @@ def main():
         save_steps=args.save_steps,
         save_total_limit=args.save_total_limit,
         dataloader_drop_last=True,
-        ddp_find_unused_parameters=False,
+        # In symmetric mode, SparseStaticEmbedding exists but receives no inputs
+        # (everything routes to "document"), so DDP must tolerate unused parameters.
+        # In asymmetric mode, query params are frozen so DDP can be strict.
+        ddp_find_unused_parameters=args.symmetric,
+        router_mapping=router_mapping,
     )
-    if router_mapping is not None:
-        training_args_kwargs["router_mapping"] = router_mapping
 
     training_args = SparseEncoderTrainingArguments(**training_args_kwargs)
 
